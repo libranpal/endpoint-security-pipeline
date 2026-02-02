@@ -15,7 +15,6 @@ import java.util.function.Supplier;
  *
  * <p>Simulates a sequential event stream — each event is generated, normalized,
  * and written before the next. Caller-controlled flush at a fixed interval.
- * A 10ms sleep between events throttles throughput to a realistic rate.
  *
  * <p>In the real world, we would write to a Kinesis stream so that we can come
  * off as quickly as possible. However, for this exercise we write directly to
@@ -24,7 +23,6 @@ import java.util.function.Supplier;
 public class DefaultGenerationMode implements GenerationMode {
 
     private static final Logger logger = LoggerFactory.getLogger(DefaultGenerationMode.class);
-    private static final long SLEEP_MS = 10;
     private static final int FLUSH_INTERVAL = 100;
 
     private final EventWriter writer;
@@ -49,13 +47,6 @@ public class DefaultGenerationMode implements GenerationMode {
                 if (count % FLUSH_INTERVAL == 0) {
                     writer.flush();
                     logger.info("Events written: {}", count);
-                }
-
-                try {
-                    Thread.sleep(SLEEP_MS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    running.set(false);
                 }
             }
         } finally {

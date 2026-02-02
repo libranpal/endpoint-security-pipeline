@@ -75,9 +75,14 @@ public class SqliteEventRepository implements EventRepository {
     // This follows the HikariCP recommendation of cores * 2 as an upper bound.
     private static final int POOL_SIZE = Runtime.getRuntime().availableProcessors();
 
+    // SQLite busy timeout in milliseconds. When another thread holds the write lock,
+    // the driver retries for this duration before throwing SQLITE_BUSY. Without this,
+    // concurrent flushes from parallel virtual threads fail immediately.
+    private static final int BUSY_TIMEOUT_MS = 30_000;
+
     public SqliteEventRepository(String sqlitePath, int batchSize) {
         HikariConfig config = new HikariConfig();
-        config.setJdbcUrl("jdbc:sqlite:" + sqlitePath);
+        config.setJdbcUrl("jdbc:sqlite:" + sqlitePath + "?busy_timeout=" + BUSY_TIMEOUT_MS);
         config.setMaximumPoolSize(POOL_SIZE);
         this.dataSource = new HikariDataSource(config);
         this.ownsDataSource = true;
