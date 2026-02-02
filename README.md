@@ -597,3 +597,91 @@ mvn test
   WARN  AUTH GET /api/v1/alerts → 403 | reason=Forbidden: insufficient role
   ```
   In production, these audit events would be shipped to a SIEM (Splunk, Elasticsearch) for alerting and forensic analysis.
+
+---
+
+## Production Considerations
+
+This project is scoped as a single-node assessment. Below are the changes we would make for a production deployment handling sustained high-volume endpoint telemetry.
+
+### Rate Limiting
+
+The API currently has no rate limiting — any authenticated client can issue unlimited requests. In production:
+
+- **Per-client rate limits** using a token bucket or sliding window algorithm, keyed on the JWT `sub` or `client_id` claim. A library like [Bucket4j](https://github.com/bucket4j/bucket4j) integrates directly with Javalin's `beforeMatched` hook.
+- **Tiered limits by role** — analysts querying summaries might get 100 req/s, while admin alert queries (which hit MongoDB) might be capped at 30 req/s to protect the database.
+- **429 Too Many Requests** response with a `Retry-After` header so clients can back off gracefully.
+- **Distributed rate limiting** — when running multiple API instances behind a load balancer, per-instance token buckets are insufficient. A shared store (Redis with `INCR`/`EXPIRE`, or a dedicated rate-limit sidecar like Envoy) ensures limits are enforced globally.
+
+### Monitoring & Observability
+
+The current setup relies on stdout logging. A production deployment would add:
+
+- **Metrics (Prometheus/Micrometer)** — instrument the pipeline with counters and histograms:
+  - `events_generated_total` (by shard), `events_ingested_total` (by store), `events_ingested_errors_total`
+  - `api_request_duration_seconds` (by endpoint, status code), `api_requests_total`
+  - `auth_failures_total` (by reason: expired, wrong audience, insufficient role)
+  - `db_connection_pool_active`, `db_connection_pool_pending` (HikariCP exposes these via JMX/Micrometer)
+  - `mongodb_operation_duration_seconds`, `sqlite_batch_flush_duration_seconds`
+- **Distributed tracing (OpenTelemetry)** — trace a request from API entry through service layer to database query. Critical for diagnosing latency in the alert query path (MongoDB filter construction → index scan → cursor serialization).
+- **Health checks** — a `/health` endpoint that verifies SQLite connectivity (simple `SELECT 1`), MongoDB connectivity (`ping`), and returns degraded status if either store is unreachable. Load balancers use this to route traffic away from unhealthy instances.
+- **Structured logging (JSON)** — replace the current text-based log format with structured JSON logs (Logback + `logstash-logback-encoder`). This enables log aggregation tools (ELK, Datadog, CloudWatch) to index and query on fields like `endpoint_id`, `user`, `status`, and `duration` without regex parsing.
+
+### Alerting
+
+Beyond monitoring dashboards, automated alerts would fire on:
+
+- **Ingestion lag** — if `events_ingested_total` stops increasing for >N minutes, the pipeline is stalled.
+- **Error rate spikes** — if `api_requests_total{status=5xx}` exceeds a threshold (e.g., >1% of traffic), trigger an on-call page.
+- **Auth anomalies** — a sudden spike in `auth_failures_total` (especially from a single `client_id` or IP) may indicate a credential stuffing or brute-force attack. Alert on rate-of-change, not absolute count.
+- **Database saturation** — HikariCP pending connection count sustained above zero indicates pool exhaustion. MongoDB slow query log entries (>100ms) indicate missing indexes or query plan regression.
+- **Disk space** — SQLite and JSONL shard files grow unbounded without retention policies. Alert when disk usage crosses 80%.
+
+These alerts would be configured in Prometheus Alertmanager, PagerDuty, or Datadog Monitors, with severity-based routing (Slack for warnings, PagerDuty for critical).
+
+### Data Partitioning & Sharding
+
+The current setup uses a single SQLite file and a single MongoDB collection. At scale:
+
+**SQLite → PostgreSQL with partitioning:**
+- SQLite does not support table partitioning. For high write throughput, we would migrate to PostgreSQL.
+- **Range partitioning on `timestamp`** (e.g., monthly partitions) keeps the active partition small and enables fast partition pruning on time-range queries. Old partitions can be detached and archived without affecting query performance on recent data.
+- **Partition-level indexing** — each partition gets its own B-tree index on `endpoint_id`, keeping index size proportional to the partition rather than the full table.
+
+**MongoDB sharding:**
+- **Shard key: `endpoint_id`** — distributes alerts across shards by endpoint. Queries filtered by `endpoint_id` are routed to a single shard (targeted query), avoiding scatter-gather. The cardinality of endpoint IDs (~thousands of endpoints) provides good distribution.
+- **Hashed shard key vs ranged** — hashed `endpoint_id` ensures even distribution but prevents range scans on endpoint ID (rarely needed). Ranged sharding on a compound key `{endpoint_id, timestamp}` supports both targeted lookups and time-range scans within an endpoint.
+- **Chunk splitting** — MongoDB auto-splits chunks when they exceed 128 MB. For burst ingestion (e.g., a compromised endpoint generating thousands of alerts), the balancer migrates chunks across shards to prevent hotspots.
+- **Config servers and mongos routers** — sharding requires a config replica set (metadata) and mongos routers (query routing), adding operational complexity. For moderate scale, a single replica set with larger hardware is simpler and sufficient.
+
+### Database Replication & Read Replicas
+
+**MongoDB replica set:**
+- The current single-node MongoDB has no redundancy. A 3-node replica set (1 primary + 2 secondaries) provides automatic failover — if the primary goes down, the replica set elects a new primary within seconds.
+- **Read replicas for API queries** — the API server can read from secondaries using `ReadPreference.secondaryPreferred()`. This offloads read traffic from the primary, which handles ingestion writes. Alert queries (especially deep pagination scans) no longer compete with `insertMany` operations for I/O.
+- **Causal consistency** — with `ReadConcern.MAJORITY` and `ReadPreference.secondary()`, a client that just wrote an alert is guaranteed to see it on subsequent reads, even from a secondary. Without this, there is a replication lag window (typically <100ms) where a freshly ingested alert might not appear in API results.
+
+**PostgreSQL (if replacing SQLite):**
+- **Streaming replication** with one or more read replicas. The API server connects to the replica for `SELECT` queries; the ingestor connects to the primary for `INSERT` operations.
+- **Connection routing** — a connection proxy like PgBouncer or the application's datasource configuration can route read-only transactions to replicas automatically (`target_server_type=preferSlave` in the JDBC URL or Spring's `@Transactional(readOnly = true)` routing).
+- **Replication lag monitoring** — query `pg_stat_replication` on the primary and alert if `replay_lag` exceeds a threshold (e.g., >1 second). Stale reads from a lagging replica may cause an analyst to miss a recent alert.
+
+### Data Retention & Archival
+
+- **TTL indexes in MongoDB** — `db.alerts.createIndex({timestamp: 1}, {expireAfterSeconds: 7776000})` automatically deletes alerts older than 90 days. This prevents unbounded collection growth without manual cleanup.
+- **PostgreSQL partition detach** — monthly partitions older than the retention window can be detached and moved to cold storage (S3, Glacier) for compliance, then dropped from the active table. Queries against the active table are unaffected.
+- **JSONL file rotation** — the sharded writer already rotates segment files. In production, completed and compacted files would be uploaded to object storage (S3) and deleted locally. A lifecycle policy on the S3 bucket handles long-term retention tiers.
+
+### Secrets Management
+
+The bundled keystore with a default password (`changeit`) is suitable for assessment but not for production:
+
+- **External secrets injection** — keystore passwords, MongoDB connection strings, and any API keys should come from environment variables or a secrets manager (AWS Secrets Manager, HashiCorp Vault, Kubernetes Secrets).
+- **Key rotation** — the RS256 signing key should be rotatable without downtime. Publish the public key via a JWKS endpoint (`/.well-known/jwks.json`) so API servers fetch the current key set dynamically. During rotation, both old and new keys are active for a transition period.
+- **Short-lived tokens** — reduce the token lifetime from 1 week to 5-15 minutes. Pair with refresh token rotation (RFC 6749 §6) or delegate token issuance entirely to an OAuth2 authorization server (Keycloak, Auth0) that handles token lifecycle, key rotation, and client management.
+
+### TLS & Network Security
+
+- **TLS termination** — the API currently runs plain HTTP. In production, terminate TLS at a reverse proxy (Nginx, Envoy) or load balancer, or configure Javalin's embedded Jetty with an SSL context.
+- **Mutual TLS (mTLS)** — for service-to-service communication (e.g., ingestor → MongoDB, API → databases), mTLS ensures both parties authenticate. This is especially relevant in zero-trust network architectures.
+- **Network segmentation** — databases should not be directly accessible from the internet. Place MongoDB and PostgreSQL in a private subnet, accessible only from the application tier.
