@@ -10,10 +10,27 @@ import java.io.IOException;
  */
 public interface EventWriter extends AutoCloseable {
 
+    /**
+     * Writes a single event to the output. The event may be buffered
+     * internally — call {@link #flush()} to guarantee persistence.
+     *
+     * @param event the normalized event to write
+     * @throws IOException if the underlying I/O operation fails
+     */
     void write(SecurityEvent event) throws IOException;
 
+    /**
+     * Flushes any buffered events to the underlying output.
+     *
+     * @throws IOException if the underlying I/O operation fails
+     */
     void flush() throws IOException;
 
+    /**
+     * Flushes remaining buffered events and releases underlying resources.
+     *
+     * @throws IOException if the underlying I/O operation fails
+     */
     @Override
     void close() throws IOException;
 }

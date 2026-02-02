@@ -17,10 +17,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * High-throughput event writer that distributes writes across N shard files.
  * Each shard rotates through segment files; a background compactor merges
- * completed segments. Designed for use with virtual threads — each thread
+ * completed segments. Designed for use with parallel threads — each thread
  * gets its own {@link ShardWriter} via {@link #shardWriter(int)}.
  *
- * <p>This simulates a Kinesis-like architecture where multiple producers
+ * <p>The write path mirrors an LSM (Log-Structured Merge) tree: events are
+ * appended sequentially to per-shard segment files (the "memtable flush"
+ * analog), and the background compactor merges completed segments into larger
+ * compacted files (the "compaction" step). This achieves high write throughput
+ * because sequential appends avoid random I/O, and compaction runs
+ * asynchronously without blocking writers.
+ *
+ * <p>This also simulates a Kinesis-like architecture where multiple producers
  * write to independent shards. Timestamps are NOT globally ordered across
  * shards — the database layer handles ordering at query time.
  */
@@ -63,8 +70,9 @@ public class ShardedEventWriter implements EventWriter {
     }
 
     /**
-     * Not used in advanced mode — each thread writes to its own shard writer directly.
-     * Provided for EventWriter interface compliance; round-robins across shards.
+     * Writes an event by round-robining across shards based on thread ID.
+     * Callers that need affinity to a specific shard should use
+     * {@link #shardWriter(int)} instead for better locality.
      */
     @Override
     public void write(SecurityEvent event) throws IOException {
